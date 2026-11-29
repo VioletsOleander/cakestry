@@ -25,9 +25,8 @@ impl TickEventService {
         }
     }
 
-    pub fn run(&self) {
+    pub fn start(&self) {
         let interval = Duration::from_millis(self.interval);
-
         let tick_tx = self.tick_tx.clone();
         let tickstop_rx = self.tickstop_rx.clone();
 

@@ -1,21 +1,24 @@
 use async_openai::types::responses::{
-    EasyInputMessage, FunctionCallOutputItemParam, FunctionToolCall, InputItem, Item, OutputStatus,
-    ReasoningItem, ReasoningItemContent, ReasoningTextContent, Role, SummaryPart,
-    SummaryTextContent, WebSearchCallStatus, WebSearchToolCall, WebSearchToolCallAction,
+    EasyInputMessage, FunctionCallOutputItemParam, FunctionToolCall, InputItem, Item,
+    OutputMessage, OutputMessageContent, OutputStatus, ReasoningItem, ReasoningItemContent,
+    ReasoningTextContent, Role, SummaryPart, SummaryTextContent, WebSearchCallStatus,
+    WebSearchToolCall, WebSearchToolCallAction,
 };
 
-pub enum Record {
-    Prompt(String),
-    Response {
-        status: ResponseStatus,
-        content: ResponseContent,
-    },
+pub struct Turn {
+    prompt: String,
+    responses: Vec<Response>,
+}
+
+pub struct Response {
+    status: ResponseStatus,
+    content: ResponseContent,
 }
 
 #[derive(Clone, Copy)]
 pub enum ResponseStatus {
     InProgress,
-    InComplete,
+    Incomplete,
     Completed,
 }
 
@@ -48,8 +51,66 @@ pub enum ToolInvokeContent {
     },
 }
 
-impl From<&Record> for InputItem {
-    fn from(value: &Record) -> Self {
+impl From<ReasoningItem> for ResponseContent {
+    fn from(value: ReasoningItem) -> Self {
+        ResponseContent::Reason {
+            content: value.content.map(|v| {
+                v.into_iter()
+                    .map(|ReasoningItemContent::ReasoningText(ReasoningTextContent { text })| text)
+                    .reduce(|acc, v| acc + &v)
+                    .unwrap_or_default()
+            }),
+            summary: value
+                .summary
+                .into_iter()
+                .map(|SummaryPart::SummaryText(SummaryTextContent { text })| text)
+                .collect(),
+        }
+    }
+}
+
+impl From<FunctionToolCall> for ResponseContent {
+    fn from(value: FunctionToolCall) -> Self {
+        ResponseContent::ToolInvoke {
+            id: value.call_id,
+            content: ToolInvokeContent::Function {
+                name: value.name,
+                arguments: value.arguments,
+            },
+        }
+    }
+}
+
+impl From<WebSearchToolCall> for ResponseContent {
+    fn from(value: WebSearchToolCall) -> Self {
+        ResponseContent::ToolInvoke {
+            id: value.id,
+            content: ToolInvokeContent::WebSearch {
+                action: value.action,
+                status: value.status,
+            },
+        }
+    }
+}
+
+impl From<OutputMessage> for ResponseContent {
+    fn from(value: OutputMessage) -> Self {
+        ResponseContent::Answer(
+            value
+                .content
+                .into_iter()
+                .map(|v| match v {
+                    OutputMessageContent::OutputText(text) => text.text,
+                    OutputMessageContent::Refusal(refusal) => refusal.refusal,
+                })
+                .reduce(|acc, v| acc + &v)
+                .unwrap_or_default(),
+        )
+    }
+}
+
+impl From<&Response> for InputItem {
+    fn from(value: &Response) -> Self {
         match value {
             Record::Prompt(content) => EasyInputMessage {
                 role: Role::User,
@@ -85,6 +146,7 @@ fn from_response(status: &ResponseStatus, content: &ResponseContent) -> InputIte
         .into(),
         ResponseContent::ToolInvoke { id, content } => from_tool_invoke(&id, &content),
         // Function call is managed locally so use the status type defined by us instaed of openai sdk.
+        // Actually, except for remote tool calls, all record's status should be managed locally.
         ResponseContent::ToolResult { id, content } => from_tool_result(&id, &content, status),
     }
 }
@@ -124,7 +186,7 @@ impl From<ResponseStatus> for OutputStatus {
     fn from(value: ResponseStatus) -> Self {
         match value {
             ResponseStatus::InProgress => OutputStatus::InProgress,
-            ResponseStatus::InComplete => OutputStatus::Incomplete,
+            ResponseStatus::Incomplete => OutputStatus::Incomplete,
             ResponseStatus::Completed => OutputStatus::Completed,
         }
     }

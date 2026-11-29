@@ -1,9 +1,14 @@
 use async_openai::error::OpenAIError;
-use async_openai::types::responses::{OutputItem, ResponseStreamEvent, Role};
+use async_openai::types::responses::{
+    FunctionToolCall, OutputItem, ResponseFunctionCallArgumentsDeltaEvent,
+    ResponseOutputItemAddedEvent, ResponseOutputItemDoneEvent, ResponseReasoningTextDeltaEvent,
+    ResponseStreamEvent, ResponseTextDeltaEvent, WebSearchToolCall,
+};
 
+use crate::config::Tool;
 use crate::event::service::{TickEventService, ToolEventService};
-use crate::state::entry::{LastMessage, LastToolCall, Message, ToolCall};
-use crate::state::{AssistantStage, State, ToolCallStage};
+use crate::state::State;
+use crate::state::session::record::{Record, ResponseContent, ResponseStatus, ToolInvokeContent};
 
 pub struct ResponseEventHandler<'a> {
     tick_service: &'a TickEventService,
@@ -19,8 +24,6 @@ impl<'a> ResponseEventHandler<'a> {
     }
 
     pub fn handle(&self, event: Result<ResponseStreamEvent, OpenAIError>, state: &mut State) {
-        // A stream should either ends with item message + tool call or tool call. Message item is
-        // supposed to never appear after a tool call item.
         match event {
             Ok(event) => self.handle_event(event, state),
             Err(error) => self.handle_error(error, state),
@@ -29,68 +32,171 @@ impl<'a> ResponseEventHandler<'a> {
 
     fn handle_event(&self, event: ResponseStreamEvent, state: &mut State) {
         match event {
-            ResponseStreamEvent::ResponseOutputItemAdded(event) => match event.item {
-                OutputItem::Reasoning(_) => {
-                    state.response_stage = AssistantStage::Think;
-                }
-                OutputItem::Message(message) => {
-                    self.stop_tick(state);
-
-                    state.entries.push(Message::from(message).into());
-                    state.response_stage = AssistantStage::Answer;
-                }
-                OutputItem::FunctionCall(call) => {
-                    self.stop_tick(state);
-
-                    state.entries.push(ToolCall::from(call).into());
-                    state.response_stage = AssistantStage::Answer;
-                }
-                _ => (),
-            },
-            ResponseStreamEvent::ResponseOutputTextDelta(event) => {
-                state
-                    .entries
-                    .last_message(Role::Assistant)
-                    .push_content(&event.delta);
+            ResponseStreamEvent::ResponseOutputItemAdded(event) => {
+                self.handle_item_add(event, state)
+            }
+            ResponseStreamEvent::ResponseReasoningTextDelta(event) => {
+                handle_reason_delta(event, state)
             }
             ResponseStreamEvent::ResponseFunctionCallArgumentsDelta(event) => {
-                state.entries.last_toolcall().push_arguments(&event.delta);
+                handle_args_delta(event, state)
+            }
+            ResponseStreamEvent::ResponseOutputTextDelta(event) => {
+                handle_answer_delta(event, state)
             }
             ResponseStreamEvent::ResponseOutputItemDone(event) => {
-                if let OutputItem::FunctionCall(call) = event.item {
-                    self.tool_service
-                        .run(call.call_id, call.name, call.arguments);
-                    self.tick_service.run();
+                self.handle_item_done(event, state)
+            }
+            ResponseStreamEvent::ResponseCompleted(_) => {}
+            ResponseStreamEvent::ResponseIncomplete(_) => {}
+            ResponseStreamEvent::ResponseFailed(_) => {}
+            _ => (),
+        }
+    }
 
-                    state.response_stage = AssistantStage::Finish;
-                    state.toolcall_stage = ToolCallStage::Create;
-                }
+    fn handle_error(&mut self, _error: OpenAIError, state: &mut State) {
+        // TODO: raise a notification about error.
+        // Errors are raised when we do not successfully receive a stream event, such kind of error
+        // is only relevant to the host side and is not relevant to the model's context.
+        self.tick_service.stop();
+    }
+
+    fn handle_item_add(&self, event: ResponseOutputItemAddedEvent, state: &mut State) {
+        match event.item {
+            OutputItem::Reasoning(item) => {
+                push_record(item, state);
+                self.enqueue_tick(state);
             }
-            ResponseStreamEvent::ResponseCompleted(_) => {
-                state.response_stage = AssistantStage::Finish;
+            OutputItem::FunctionCall(item) => {
+                push_record(item, state);
+                self.enqueue_tick(state);
             }
-            ResponseStreamEvent::ResponseIncomplete(_) => {
-                state.response_stage = AssistantStage::Finish;
+            OutputItem::WebSearchCall(item) => {
+                push_record(item, state);
+                self.enqueue_tick(state);
             }
-            ResponseStreamEvent::ResponseFailed(_) => {
-                state.response_stage = AssistantStage::Finish;
+            OutputItem::Message(item) => push_record(item, state),
+            _ => (),
+        }
+    }
+
+    fn handle_item_done(&self, event: ResponseOutputItemDoneEvent, state: &mut State) {
+        match event.item {
+            OutputItem::Reasoning(item) => self.dequeue_tick(state),
+            OutputItem::FunctionCall(item) => {
+                self.handle_function_call(item, state);
+                self.dequeue_tick(state);
+            }
+            OutputItem::WebSearchCall(item) => {
+                handle_websearch_call(item, state);
+                self.dequeue_tick(state);
             }
             _ => (),
         }
     }
 
-    fn handle_error(&self, _error: OpenAIError, state: &mut State) {
-        self.stop_tick(state);
-        state.response_stage = AssistantStage::Finish;
+    fn handle_function_call(&self, call: FunctionToolCall, state: &mut State) {
+        let avaiable_functions = state.tools.iter().filter_map(|v| match v {
+            Tool::Function { name, enabled, .. } if *enabled => Some(name),
+            _ => None,
+        });
+
+        self.tool_service.run(call, avaiable_functions);
     }
 
-    fn stop_tick(&self, state: &State) {
-        // Match response stage to avoid sending TickStopEvent multiple times.
-        if matches!(
-            state.response_stage,
-            AssistantStage::Create | AssistantStage::Think
-        ) {
+    fn enqueue_tick(&self, state: &mut State) {
+        state.tick_queue += 1;
+
+        if state.tick_queue == 1 {
+            self.tick_service.start();
+        }
+    }
+
+    fn dequeue_tick(&self, state: &mut State) {
+        state.tick_queue -= 1;
+
+        if state.tick_queue == 1 {
             self.tick_service.stop();
         }
     }
+}
+
+fn push_record(item: impl Into<ResponseContent>, state: &mut State) {
+    state.session().records.push(Record::Response {
+        status: ResponseStatus::InProgress,
+        content: item.into(),
+    });
+}
+
+fn handle_reason_delta(event: ResponseReasoningTextDeltaEvent, state: &mut State) {
+    for record in state.session().records.iter_mut().rev() {
+        if let Record::Response {
+            content: ResponseContent::Reason { content, .. },
+            ..
+        } = record
+        {
+            content.get_or_insert_default().push_str(&event.delta);
+            return;
+        }
+    }
+
+    unreachable!("there should exist a response record for reason")
+}
+
+fn handle_answer_delta(event: ResponseTextDeltaEvent, state: &mut State) {
+    for record in state.session().records.iter_mut().rev() {
+        if let Record::Response {
+            content: ResponseContent::Answer(content),
+            ..
+        } = record
+        {
+            content.push_str(&event.delta);
+            return;
+        }
+    }
+
+    unreachable!("there should exist a response record for answer")
+}
+
+fn handle_args_delta(event: ResponseFunctionCallArgumentsDeltaEvent, state: &mut State) {
+    for record in state.session().records.iter_mut().rev() {
+        if let Record::Response {
+            content:
+                ResponseContent::ToolInvoke {
+                    content: ToolInvokeContent::Function { arguments, .. },
+                    ..
+                },
+            ..
+        } = record
+        {
+            arguments.push_str(&event.delta);
+            return;
+        }
+    }
+
+    unreachable!("there should exist a response record for function tool invoke")
+}
+
+fn handle_websearch_call(call: WebSearchToolCall, state: &mut State) {
+    for record in state.session().records.iter_mut().rev() {
+        if let Record::Response {
+            content:
+                ResponseContent::ToolInvoke {
+                    id,
+                    content: ToolInvokeContent::WebSearch { action, status },
+                },
+            ..
+        } = record
+            && call.id == *id
+        {
+            *action = call.action;
+            *status = call.status;
+            return;
+        }
+    }
+
+    unreachable!(
+        "there should exist a response record for websearch tool invoke with id {}",
+        call.id
+    )
 }

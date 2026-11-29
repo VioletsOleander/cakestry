@@ -17,7 +17,8 @@ pub struct State {
     pub providers: Vec<Provider>,
     pub tools: Vec<Tool>,
 
-    pub tick: usize,
+    pub tick: Option<usize>,
+    pub tick_queue: usize,
     pub should_exit: bool,
 }
 

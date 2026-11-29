@@ -7,22 +7,18 @@ use crossterm::terminal;
 
 use crate::command::CommandHandler;
 use crate::config::Tool;
-use crate::event::service::{ResponseEventService, TickEventService};
+use crate::event::service::ResponseEventService;
 use crate::state::State;
 use crate::state::session::Mode;
 use crate::state::session::record::Record;
 
 pub struct TerminalEventHandler<'a> {
     resp_service: &'a ResponseEventService,
-    tick_service: &'a TickEventService,
 }
 
 impl<'a> TerminalEventHandler<'a> {
-    pub fn new(resp_service: &'a ResponseEventService, tick_service: &'a TickEventService) -> Self {
-        Self {
-            resp_service,
-            tick_service,
-        }
+    pub fn new(resp_service: &'a ResponseEventService) -> Self {
+        Self { resp_service }
     }
 
     pub fn handle(&self, event: Event, state: &mut State) -> Result<()> {
@@ -171,7 +167,6 @@ impl<'a> TerminalEventHandler<'a> {
                 make_tools(state),
                 make_model(state),
             );
-            self.tick_service.run();
         }
     }
 

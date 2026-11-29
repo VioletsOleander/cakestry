@@ -1,7 +1,5 @@
 use crate::event::ToolEvent;
 use crate::event::service::{ResponseEventService, TickEventService};
-use crate::state::entry::ToolCallResult;
-use crate::state::{AssistantStage, State, ToolCallStage};
 
 pub struct ToolEventHandler<'a> {
     resp_service: &'a ResponseEventService,
@@ -20,21 +18,18 @@ impl<'a> ToolEventHandler<'a> {
         self.stop_tick(state);
 
         state.entries.push(make_result(event).into());
-        state.toolcall_stage = ToolCallStage::Finish;
 
         self.resp_service.create_responses(
             state.input_param(),
             state.tools.clone(),
             state.model().to_string(),
         );
-        self.tick_service.run();
-
-        state.response_stage = AssistantStage::Create;
+        self.tick_service.create_ticks();
     }
 
     fn stop_tick(&self, state: &State) {
         if matches!(state.toolcall_stage, ToolCallStage::Create) {
-            self.tick_service.stop();
+            self.tick_service.cancel_ticks();
         }
     }
 }

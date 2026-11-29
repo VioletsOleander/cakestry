@@ -20,7 +20,8 @@ impl ResponseEventService {
         state: &State,
         sender: Sender<Result<ResponseStreamEvent, OpenAIError>>,
     ) -> Result<Self> {
-        let provider = &state.providers[state.provider_index];
+        let provider_index = state.sessions[state.session_index].provider_index;
+        let provider = &state.providers[provider_index];
 
         let openai_config = OpenAIConfig::default()
             .with_api_key(provider.api_key.clone())
@@ -60,12 +61,14 @@ impl ResponseEventService {
                     while let Some(result) = stream.next().await {
                         tracing::debug!("received result: {:#?}", result);
 
-                        let _ = sender.send(result);
+                        sender
+                            .send(result)
+                            .expect("the response event channel should be connected");
                     }
                 }
-                Err(err) => {
-                    let _ = sender.send(Err(err));
-                }
+                Err(err) => sender
+                    .send(Err(err))
+                    .expect("the response event channel should be connected"),
             }
         });
     }
