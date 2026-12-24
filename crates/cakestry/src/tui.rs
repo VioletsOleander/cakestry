@@ -47,7 +47,7 @@ impl Tui {
             .areas(frame.area());
 
             render_stream(state, stream_area, frame);
-            render_seperator(separator_area, frame);
+            render_separator(separator_area, frame);
             render_statusline(state, statusline_area, frame);
         })?;
 
@@ -82,6 +82,6 @@ fn restore() {
     }
 }
 
-fn render_seperator(area: Rect, frame: &mut Frame) {
+fn render_separator(area: Rect, frame: &mut Frame) {
     Fill::new("_").render(area, frame.buffer_mut());
 }

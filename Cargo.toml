@@ -13,3 +13,14 @@ repository = "https://github.com/VioletsOleander/cakestry"
 [profile.dist]
 inherits = "release"
 lto = "thin"
+
+# Tool: Typos
+[workspace.metadata.typos.files]
+extend-exclude = [
+  "/crates/cakestry/src/state/buffer.rs",
+  "/crates/cakestry/src/tui/stream/textwrap.rs",
+  "/CHANGELOG.md",
+]
+
+[workspace.metadata.typos.default.extend-words]
+Ratatui = "Ratatui"

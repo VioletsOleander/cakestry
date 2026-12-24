@@ -46,7 +46,7 @@ impl ResponseEventService {
             .tools(tools)
             .stream(true)
             .build()
-            .expect("model, input and tools should be enough to make CreaseReponse");
+            .expect("model, input and tools should be enough to make CreateResponse");
 
         tracing::debug!("the request to be sent is: {:#?}", request);
 
