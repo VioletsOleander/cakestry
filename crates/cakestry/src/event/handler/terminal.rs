@@ -10,7 +10,7 @@ use crate::config::Tool;
 use crate::event::service::ResponseEventService;
 use crate::state::State;
 use crate::state::session::Mode;
-use crate::state::session::record::Record;
+use crate::state::session::turn::Turn;
 
 pub struct TerminalEventHandler<'a> {
     resp_service: &'a ResponseEventService,
@@ -160,7 +160,7 @@ impl<'a> TerminalEventHandler<'a> {
 
     fn submit_prompt(&self, state: &mut State) {
         if let Some(prompt) = state.session().prompt_buffer.take_content() {
-            state.session().records.push(Record::Prompt(prompt));
+            state.session().turns.push(Turn::new(prompt));
 
             self.resp_service.create_responses(
                 make_input_param(state),
@@ -186,7 +186,14 @@ fn scroll_down(state: &mut State, delta: usize) {
 }
 
 fn make_input_param(state: &mut State) -> InputParam {
-    let mut input_items: Vec<InputItem> = Vec::with_capacity(1 + state.session().records.len());
+    let mut input_items: Vec<InputItem> = Vec::with_capacity(
+        1 + state
+            .session()
+            .turns
+            .iter()
+            .map(|v| v.num_input_items())
+            .sum::<usize>(),
+    );
 
     input_items.push(
         EasyInputMessage {
@@ -197,8 +204,8 @@ fn make_input_param(state: &mut State) -> InputParam {
         .into(),
     );
 
-    for record in state.session().records.iter() {
-        input_items.push(record.into());
+    for turn in state.session().turns.iter() {
+        input_items.extend(turn.input_items());
     }
 
     input_items.into()
@@ -226,8 +233,8 @@ fn make_tools(state: &mut State) -> Vec<OpenAITool> {
 }
 
 fn make_model(state: &mut State) -> String {
-    let session = &state.sessions[state.session_index];
-    let provider = &state.providers[session.provider_index];
+    let provider_index = state.session().provider_index;
+    let model_index = state.session().model_index;
 
-    provider.models[session.model_index].clone()
+    state.providers[provider_index].models[model_index].clone()
 }

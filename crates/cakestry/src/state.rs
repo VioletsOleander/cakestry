@@ -62,6 +62,7 @@ impl State {
         })
     }
 
+    /// Return the active session.
     pub fn session(&mut self) -> &mut Session {
         &mut self.sessions[self.session_index]
     }

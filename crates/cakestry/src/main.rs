@@ -50,7 +50,7 @@ fn main() -> Result<()> {
     let tool_service = ToolEventService::new(tool_tx);
     let tick_service = TickEventService::new(tick_tx);
 
-    let term_handler = TerminalEventHandler::new(&resp_service, &tick_service);
+    let term_handler = TerminalEventHandler::new(&resp_service);
     let resp_handler = ResponseEventHandler::new(tool_service, &tick_service);
     let tool_handler = ToolEventHandler::new(&resp_service, &tick_service);
     let tick_handler = TickEventHandler::new();
