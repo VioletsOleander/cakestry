@@ -1,14 +1,16 @@
 use async_openai::error::OpenAIError;
 use async_openai::types::responses::{
-    FunctionToolCall, OutputItem, ResponseFunctionCallArgumentsDeltaEvent,
-    ResponseOutputItemAddedEvent, ResponseOutputItemDoneEvent, ResponseReasoningTextDeltaEvent,
-    ResponseStreamEvent, ResponseTextDeltaEvent, WebSearchToolCall,
+    OutputItem, ResponseOutputItemAddedEvent, ResponseOutputItemDoneEvent, ResponseStreamEvent,
+    SummaryPart, SummaryTextContent, WebSearchToolCallAction,
 };
 
 use crate::config::Tool;
+use crate::event::service::tool::ToolCall;
 use crate::event::service::{TickEventService, ToolEventService};
 use crate::state::State;
-use crate::state::session::record::{Record, ResponseContent, ResponseStatus, ToolInvokeContent};
+use crate::state::session::turn::{
+    Response, ResponseContent, ResponseStatus, ToolInvokeContent, Turn,
+};
 
 pub struct ResponseEventHandler<'a> {
     tick_service: &'a TickEventService,
@@ -36,72 +38,147 @@ impl<'a> ResponseEventHandler<'a> {
                 self.handle_item_add(event, state)
             }
             ResponseStreamEvent::ResponseReasoningTextDelta(event) => {
-                handle_reason_delta(event, state)
+                push_delta(
+                    &event.delta,
+                    |c| match c {
+                        ResponseContent::Reason { content, .. } => {
+                            Some(content.get_or_insert_default())
+                        }
+                        _ => None,
+                    },
+                    find_response(&event.item_id, last_turn(state)),
+                );
             }
             ResponseStreamEvent::ResponseFunctionCallArgumentsDelta(event) => {
-                handle_args_delta(event, state)
+                push_delta(
+                    &event.delta,
+                    |c| match c {
+                        ResponseContent::ToolInvoke(ToolInvokeContent::Function {
+                            arguments,
+                            ..
+                        }) => Some(arguments),
+                        _ => None,
+                    },
+                    find_response(&event.item_id, last_turn(state)),
+                );
             }
             ResponseStreamEvent::ResponseOutputTextDelta(event) => {
-                handle_answer_delta(event, state)
+                push_delta(
+                    &event.delta,
+                    |c| match c {
+                        ResponseContent::Answer(content) => Some(content),
+                        _ => None,
+                    },
+                    find_response(&event.item_id, last_turn(state)),
+                );
             }
             ResponseStreamEvent::ResponseOutputItemDone(event) => {
                 self.handle_item_done(event, state)
             }
             ResponseStreamEvent::ResponseCompleted(_) => {}
-            ResponseStreamEvent::ResponseIncomplete(_) => {}
-            ResponseStreamEvent::ResponseFailed(_) => {}
+            ResponseStreamEvent::ResponseIncomplete(_) | ResponseStreamEvent::ResponseFailed(_) => {
+                self.abort(state)
+            }
             _ => (),
         }
     }
 
-    fn handle_error(&mut self, _error: OpenAIError, state: &mut State) {
+    fn handle_error(&self, _error: OpenAIError, state: &mut State) {
         // TODO: raise a notification about error.
-        // Errors are raised when we do not successfully receive a stream event, such kind of error
-        // is only relevant to the host side and is not relevant to the model's context.
-        self.tick_service.stop();
+        self.abort(state);
     }
 
     fn handle_item_add(&self, event: ResponseOutputItemAddedEvent, state: &mut State) {
         match event.item {
             OutputItem::Reasoning(item) => {
-                push_record(item, state);
+                push_response(item, state);
                 self.enqueue_tick(state);
             }
             OutputItem::FunctionCall(item) => {
-                push_record(item, state);
+                push_response(item, state);
                 self.enqueue_tick(state);
             }
             OutputItem::WebSearchCall(item) => {
-                push_record(item, state);
+                push_response(item, state);
                 self.enqueue_tick(state);
             }
-            OutputItem::Message(item) => push_record(item, state),
+            OutputItem::Message(item) => {
+                push_response(item, state);
+                self.enqueue_tick(state);
+            }
             _ => (),
         }
     }
 
     fn handle_item_done(&self, event: ResponseOutputItemDoneEvent, state: &mut State) {
         match event.item {
-            OutputItem::Reasoning(item) => self.dequeue_tick(state),
+            OutputItem::Reasoning(item) => {
+                let response = find_response(
+                    &item.id.expect("reasoning item should have an id"),
+                    last_turn(state),
+                );
+
+                response.status = item.status.map_or(ResponseStatus::Completed, Into::into);
+                set_reasoning_summary(item.summary, response);
+
+                self.dequeue_tick(state);
+            }
             OutputItem::FunctionCall(item) => {
-                self.handle_function_call(item, state);
+                let response = find_response(
+                    &item.id.expect("function call item should have an id"),
+                    last_turn(state),
+                );
+
+                response.status = item.status.map_or(ResponseStatus::Completed, Into::into);
+                self.launch_tool_call(
+                    ToolCall {
+                        id: item.call_id,
+                        name: item.name,
+                        arguments: item.arguments,
+                    },
+                    state,
+                );
+
                 self.dequeue_tick(state);
             }
             OutputItem::WebSearchCall(item) => {
-                handle_websearch_call(item, state);
+                let response = find_response(&item.id, last_turn(state));
+
+                response.status = item.status.into();
+                set_websearch_action(item.action, response);
+
+                self.dequeue_tick(state);
+            }
+            OutputItem::Message(item) => {
+                let response = find_response(&item.id, last_turn(state));
+
+                response.status = item.status.into();
+
                 self.dequeue_tick(state);
             }
             _ => (),
         }
     }
 
-    fn handle_function_call(&self, call: FunctionToolCall, state: &mut State) {
-        let avaiable_functions = state.tools.iter().filter_map(|v| match v {
+    // Mark all unfinished responses as incomplete and stop ticking.
+    fn abort(&self, state: &mut State) {
+        for response in last_turn(state).responses.iter_mut() {
+            if let ResponseStatus::InProgress = response.status {
+                response.status = ResponseStatus::Incomplete;
+            }
+        }
+
+        state.tick_queue = 0;
+        self.tick_service.stop();
+    }
+
+    fn launch_tool_call(&self, call: ToolCall, state: &mut State) {
+        let available_tools = state.tools.iter().filter_map(|v| match v {
             Tool::Function { name, enabled, .. } if *enabled => Some(name),
             _ => None,
         });
 
-        self.tool_service.run(call, avaiable_functions);
+        self.tool_service.run(call, available_tools);
     }
 
     fn enqueue_tick(&self, state: &mut State) {
@@ -115,88 +192,59 @@ impl<'a> ResponseEventHandler<'a> {
     fn dequeue_tick(&self, state: &mut State) {
         state.tick_queue -= 1;
 
-        if state.tick_queue == 1 {
+        if state.tick_queue == 0 {
             self.tick_service.stop();
         }
     }
 }
 
-fn push_record(item: impl Into<ResponseContent>, state: &mut State) {
-    state.session().records.push(Record::Response {
-        status: ResponseStatus::InProgress,
-        content: item.into(),
-    });
+fn last_turn(state: &mut State) -> &mut Turn {
+    state
+        .session()
+        .turns
+        .last_mut()
+        .expect("the session should have at least one turn")
 }
 
-fn handle_reason_delta(event: ResponseReasoningTextDeltaEvent, state: &mut State) {
-    for record in state.session().records.iter_mut().rev() {
-        if let Record::Response {
-            content: ResponseContent::Reason { content, .. },
-            ..
-        } = record
-        {
-            content.get_or_insert_default().push_str(&event.delta);
-            return;
-        }
-    }
-
-    unreachable!("there should exist a response record for reason")
+fn push_response(item: impl Into<Response>, state: &mut State) {
+    last_turn(state).responses.push(item.into());
 }
 
-fn handle_answer_delta(event: ResponseTextDeltaEvent, state: &mut State) {
-    for record in state.session().records.iter_mut().rev() {
-        if let Record::Response {
-            content: ResponseContent::Answer(content),
-            ..
-        } = record
-        {
-            content.push_str(&event.delta);
-            return;
-        }
-    }
-
-    unreachable!("there should exist a response record for answer")
+fn find_response<'a>(id: &str, turn: &'a mut Turn) -> &'a mut Response {
+    turn.responses
+        .iter_mut()
+        .rev()
+        .find(|v| v.id.as_deref() == Some(id))
+        .unwrap_or_else(|| panic!("turn should have a response with id `{id}`"))
 }
 
-fn handle_args_delta(event: ResponseFunctionCallArgumentsDeltaEvent, state: &mut State) {
-    for record in state.session().records.iter_mut().rev() {
-        if let Record::Response {
-            content:
-                ResponseContent::ToolInvoke {
-                    content: ToolInvokeContent::Function { arguments, .. },
-                    ..
-                },
-            ..
-        } = record
-        {
-            arguments.push_str(&event.delta);
-            return;
-        }
-    }
-
-    unreachable!("there should exist a response record for function tool invoke")
+fn push_delta(
+    delta: &str,
+    extract: impl FnOnce(&mut ResponseContent) -> Option<&mut String>,
+    response: &mut Response,
+) {
+    extract(&mut response.content)
+        .expect("response should have matched content kind for delta")
+        .push_str(delta);
 }
 
-fn handle_websearch_call(call: WebSearchToolCall, state: &mut State) {
-    for record in state.session().records.iter_mut().rev() {
-        if let Record::Response {
-            content:
-                ResponseContent::ToolInvoke {
-                    id,
-                    content: ToolInvokeContent::WebSearch { action, status },
-                },
-            ..
-        } = record
-            && call.id == *id
-        {
-            *action = call.action;
-            *status = call.status;
-            return;
-        }
-    }
+fn set_reasoning_summary(parts: Vec<SummaryPart>, response: &mut Response) {
+    let ResponseContent::Reason { summary, .. } = &mut response.content else {
+        panic!("response should have reason content");
+    };
 
-    unreachable!(
-        "there should exist a response record for websearch tool invoke with id {}",
-        call.id
-    )
+    *summary = parts
+        .into_iter()
+        .map(|SummaryPart::SummaryText(SummaryTextContent { text })| text)
+        .collect();
+}
+
+fn set_websearch_action(action: Option<WebSearchToolCallAction>, response: &mut Response) {
+    let ResponseContent::ToolInvoke(ToolInvokeContent::WebSearch { action: value }) =
+        &mut response.content
+    else {
+        panic!("response should have websearch content");
+    };
+
+    *value = action;
 }

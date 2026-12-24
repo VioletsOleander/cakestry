@@ -1,12 +1,17 @@
 use std::process::Command;
 use std::thread;
 
-use anyhow::{Context, Error, anyhow};
-use async_openai::types::responses::FunctionToolCall;
+use anyhow::{Context, Result, anyhow, bail};
 use crossbeam_channel::Sender;
 use serde_json::Value;
 
 use crate::event::ToolEvent;
+
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
 
 pub struct ToolEventService {
     sender: Sender<ToolEvent>,
@@ -17,81 +22,83 @@ impl ToolEventService {
         Self { sender }
     }
 
-    pub fn run<'a>(
-        &self,
-        call: FunctionToolCall,
-        avaiable_functions: impl Iterator<Item = &'a String>,
-    ) {
-        if !avaiable_functions.into_iter().any(|v| v == &call.name) {
-            send_event(
-                &self.sender,
-                ToolEvent::Failure {
-                    call_id: call.call_id,
-                    error: anyhow!("function tool {} is not avaiable", call.name),
-                },
-            );
-            return;
-        }
+    pub fn run<'a>(&self, call: ToolCall, available_tools: impl Iterator<Item = &'a String>) {
+        let mut command = match build_command(&call, available_tools) {
+            Ok(command) => command,
+            Err(error) => {
+                send_event(
+                    &self.sender,
+                    ToolEvent::Failure {
+                        call_id: call.id,
+                        error,
+                    },
+                );
+                return;
+            }
+        };
 
-        if let Ok(value) = serde_json::from_str::<Value>(&call.arguments)
-            && let Some(args) = value.as_object()
-        {
-            // Requirement for tool: accept no args or accept "--json <arguments>".
-            // If "arguments" is too large, the os limit on argv size may be hit. See
-            // "man execve".
-            // For now, we do not consider it, if this situation happens in the future,
-            // consider classifying tools into two types: 1. use argv 2. use stdin (to
-            // avoid "arguments" too large to be passed in argv)
-            let mut command = Command::new(call.name);
-            if !args.is_empty() {
-                command.arg("--json").arg(call.arguments);
+        let sender = self.sender.clone();
+
+        thread::spawn(move || {
+            let result = command
+                .output()
+                .with_context(|| format!("failed to run tool `{}`", call.name));
+
+            let event = match result {
+                Ok(output) => ToolEvent::Success {
+                    call_id: call.id,
+                    output,
+                },
+                Err(error) => ToolEvent::Failure {
+                    call_id: call.id,
+                    error,
+                },
             };
 
-            let sender = self.sender.clone();
+            send_event(&sender, event);
+        });
+    }
+}
 
-            thread::spawn(move || {
-                let result = command.output();
-
-                match result.context("failed to start process") {
-                    Ok(output) => send_event(
-                        &sender,
-                        ToolEvent::Success {
-                            call_id: call.call_id,
-                            output,
-                        },
-                    ),
-                    Err(error) => send_event(
-                        &sender,
-                        ToolEvent::Failure {
-                            call_id: call.call_id,
-                            error,
-                        },
-                    ),
-                };
-            });
-        } else {
-            send_event(
-                &self.sender,
-                ToolEvent::Failure {
-                    call_id: call.call_id,
-                    error: anyhow!(
-                        "failed to parse arguments {} as a valid json object",
-                        call.arguments
-                    ),
-                },
-            );
-        }
+fn build_command<'a>(
+    call: &ToolCall,
+    mut available_tools: impl Iterator<Item = &'a String>,
+) -> Result<Command> {
+    if !available_tools.any(|v| v == &call.name) {
+        bail!("tool `{}` is not available", call.name);
     }
 
-    fn send_failure(&self, call_id: String, error: Error) {
-        self.sender
-            .send(ToolEvent::Failure { call_id, error })
-            .expect("the tool event channel should be connected");
+    // Requirement for tool: accept no args or accept "--json <arguments>".
+    // If "arguments" is too large, the os limit on argv size may be hit. See
+    // "man execve".
+    // For now, we do not consider it, if this situation happens in the future,
+    // consider classifying tools into two types: 1. use argv 2. use stdin (to
+    // avoid "arguments" too large to be passed in argv)
+    let mut command = Command::new(&call.name);
+    if let Some(args) = parse_args(&call.arguments)? {
+        command.arg("--json").arg(args);
+    }
+
+    Ok(command)
+}
+
+fn parse_args(arguments: &str) -> Result<Option<&str>> {
+    if arguments.trim().is_empty() {
+        return Ok(None);
+    }
+
+    match serde_json::from_str::<Value>(arguments) {
+        Ok(Value::Object(map)) if map.is_empty() => Ok(None),
+        Ok(Value::Object(_)) => Ok(Some(arguments)),
+        Ok(_) => Err(anyhow!(
+            "expected arguments to be a json object, got: {arguments}"
+        )),
+        Err(err) => Err(anyhow!("failed to parse arguments as json: {err}")),
     }
 }
 
 fn send_event(sender: &Sender<ToolEvent>, event: ToolEvent) {
-    sender
-        .send(event)
-        .expect("the tool event channel should be connected");
+    if sender.send(event).is_err() {
+        tracing::debug!("tool event channel closed, dropping event");
+    }
 }
