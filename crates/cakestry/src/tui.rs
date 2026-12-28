@@ -14,6 +14,7 @@ use crate::state::State;
 
 mod status;
 mod stream;
+mod tick;
 
 use status::render_statusline;
 use stream::render_stream;
