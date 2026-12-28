@@ -1,13 +1,28 @@
 use std::cmp;
+use std::num::NonZeroUsize;
+
+use async_openai::types::responses::{EasyInputMessage, InputItem, InputParam, Role};
 
 use super::buffer::TextBuffer;
 
 pub mod turn;
 
-use turn::Turn;
+use turn::{Record, Turn};
 
 #[derive(Clone, Copy, Default)]
-pub enum Mode {
+pub enum Phase {
+    #[default]
+    Ready,
+    Streaming {
+        pending_tools: Option<usize>,
+    },
+    Executing {
+        pending_tools: NonZeroUsize,
+    },
+}
+
+#[derive(Clone, Copy, Default)]
+pub enum InteractionMode {
     #[default]
     Prompt,
     Command,
@@ -18,11 +33,12 @@ pub enum Mode {
 pub struct Session {
     pub system_prompt: String,
     pub turns: Vec<Turn>,
-    pub scroll: Scroll,
     pub prompt_buffer: TextBuffer,
-    pub mode: Mode,
     pub provider_index: usize,
     pub model_index: usize,
+    pub scroll: Scroll,
+    pub phase: Phase,
+    pub interaction_mode: InteractionMode,
 }
 
 #[derive(Default, Clone, Copy, Debug)]
@@ -40,6 +56,22 @@ impl Session {
             ..Default::default()
         }
     }
+
+    /// Return the latest turn.
+    ///
+    /// Panics if the session has no turns.
+    pub fn last_turn_mut(&mut self) -> &mut Turn {
+        self.turns
+            .last_mut()
+            .expect("the session should have at least one turn")
+    }
+
+    /// Push a record into the latest turn.
+    ///
+    /// Panics if the session has no turns.
+    pub fn push_record(&mut self, record: impl Into<Record>) {
+        self.last_turn_mut().records.push(record.into());
+    }
 }
 
 impl Scroll {
@@ -55,3 +87,31 @@ impl Scroll {
         self.limit = limit;
     }
 }
+
+impl From<&Session> for InputParam {
+    fn from(value: &Session) -> Self {
+        let mut input_items: Vec<InputItem> = Vec::with_capacity(
+            1 + value
+                .turns
+                .iter()
+                .map(|v| v.num_input_items())
+                .sum::<usize>(),
+        );
+
+        input_items.push(
+            EasyInputMessage {
+                role: Role::System,
+                content: value.system_prompt.clone().into(),
+                ..Default::default()
+            }
+            .into(),
+        );
+
+        for turn in value.turns.iter() {
+            input_items.extend(turn.input_items());
+        }
+
+        input_items.into()
+    }
+}
+

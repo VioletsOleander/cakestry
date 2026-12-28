@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use async_openai::types::responses::Tool as OpenAITool;
 
 use crate::config::{Config, Provider, Tool};
 
@@ -18,7 +19,6 @@ pub struct State {
     pub tools: Vec<Tool>,
 
     pub tick: Option<usize>,
-    pub tick_queue: usize,
     pub should_exit: bool,
 }
 
@@ -63,7 +63,34 @@ impl State {
     }
 
     /// Return the active session.
-    pub fn session(&mut self) -> &mut Session {
+    pub fn session(&self) -> &Session {
+        &self.sessions[self.session_index]
+    }
+
+    /// Return the active session.
+    pub fn session_mut(&mut self) -> &mut Session {
         &mut self.sessions[self.session_index]
+    }
+
+    pub fn enabled_tools(&self) -> Vec<OpenAITool> {
+        let mut tools: Vec<OpenAITool> = Vec::new();
+
+        for tool in self.tools.iter() {
+            match tool {
+                Tool::Function { enabled, .. } | Tool::WebSearch { enabled, .. } => {
+                    if *enabled {
+                        tools.push(tool.into());
+                    }
+                }
+            }
+        }
+
+        tools
+    }
+
+    pub fn model(&self) -> &str {
+        let session = self.session();
+
+        &self.providers[session.provider_index].models[session.model_index]
     }
 }
