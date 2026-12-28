@@ -9,6 +9,6 @@ impl TickEventHandler {
     }
 
     pub fn handle(&self, event: TickEvent, state: &mut State) {
-        state.tick = Some(event.count);
+        state.tick = event.count;
     }
 }
