@@ -1,70 +1,90 @@
 use std::thread;
 use std::time::Duration;
 
-use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded};
+use crossbeam_channel::{RecvTimeoutError, Sender, TrySendError, unbounded};
 
-use crate::event::{TickEvent, TickStopEvent};
+use crate::event::TickEvent;
 
-#[derive(Clone)]
+enum Signal {
+    Enqueue,
+    Dequeue,
+}
+
 pub struct TickEventService {
-    interval: u64,
-    tick_tx: Sender<TickEvent>,
-    tickstop_tx: Sender<TickStopEvent>,
-    tickstop_rx: Receiver<TickStopEvent>,
+    signal_tx: Sender<Signal>,
 }
 
 impl TickEventService {
     pub fn new(tick_tx: Sender<TickEvent>) -> Self {
-        let (tickstop_tx, tickstop_rx) = bounded(1);
+        let (signal_tx, signal_rx) = unbounded();
+        let interval = Duration::from_millis(100); // 0.1s
 
-        Self {
-            interval: 100, // 0.1s
-            tick_tx,
-            tickstop_tx,
-            tickstop_rx,
+        thread::spawn(move || {
+            let mut num_active: usize = 0;
+            let mut count: usize = 0;
+
+            loop {
+                if num_active == 0 {
+                    match signal_rx.recv() {
+                        Ok(Signal::Enqueue) => {
+                            num_active = 1;
+                            count = 0;
+
+                            if !send_tick(&tick_tx, count) {
+                                break;
+                            }
+                        }
+                        Ok(Signal::Dequeue) => {}
+                        Err(_) => {
+                            tracing::debug!("tick signal channel closed, tick thread exit");
+                            break;
+                        }
+                    }
+                } else {
+                    match signal_rx.recv_timeout(interval) {
+                        Ok(Signal::Enqueue) => num_active += 1,
+                        Ok(Signal::Dequeue) => num_active = num_active.saturating_sub(1),
+                        Err(RecvTimeoutError::Timeout) => {
+                            count = count.wrapping_add(1);
+
+                            if !send_tick(&tick_tx, count) {
+                                break;
+                            }
+                        }
+                        Err(RecvTimeoutError::Disconnected) => {
+                            tracing::debug!("tick signal channel closed, tick thread exit");
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        Self { signal_tx }
+    }
+
+    pub fn enqueue(&self) {
+        if self.signal_tx.send(Signal::Enqueue).is_err() {
+            tracing::debug!("tick signal channel closed, dropping enqueue");
         }
     }
 
-    pub fn start(&self) {
-        let interval = Duration::from_millis(self.interval);
-        let tick_tx = self.tick_tx.clone();
-        let tickstop_rx = self.tickstop_rx.clone();
-
-        thread::spawn(move || {
-            let mut count = 0;
-
-            loop {
-                if tick_tx.send(TickEvent::new(count)).is_err() {
-                    break;
-                }
-
-                match tickstop_rx.try_recv() {
-                    Ok(_) => {
-                        tracing::debug!("tick stop event received, tick thread exit");
-                        break;
-                    }
-                    Err(err) if err == TryRecvError::Disconnected => {
-                        tracing::debug!(
-                            "tick stop sender unexpectedly disconnected due to {}",
-                            err
-                        );
-                        break;
-                    }
-                    _ => (),
-                }
-
-                thread::sleep(interval);
-                count += 1;
-            }
-        });
+    pub fn dequeue(&self) {
+        if self.signal_tx.send(Signal::Dequeue).is_err() {
+            tracing::debug!("tick signal channel closed, dropping dequeue");
+        }
     }
+}
 
-    pub fn stop(&self) {
-        // If thread blocking `send` is used here, deadlock will possibly happen when the channel is
-        // zero capacity: the main thread waiting for the tick thread to receive TickStopEvent, the
-        // tick thread wait for the main thread to receive TickEvent.
-        self.tickstop_tx
-            .try_send(TickStopEvent)
-            .unwrap_or_else(|err| tracing::debug!("failed to send tick stop event due to {}", err));
+/// Send a tick event without blocking. Returns `false` if the receiver has disconnected.
+fn send_tick(tick_tx: &Sender<TickEvent>, count: usize) -> bool {
+    match tick_tx.try_send(TickEvent::new(count)) {
+        // Drop the tick if the channel is full (main loop is busy); skipping a spinner frame is
+        // harmless and avoids blocking the tick thread.
+        Ok(()) | Err(TrySendError::Full(_)) => true,
+        Err(TrySendError::Disconnected(_)) => {
+            tracing::debug!("tick event channel closed, tick thread exit");
+            false
+        }
     }
 }
