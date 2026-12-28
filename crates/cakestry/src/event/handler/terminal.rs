@@ -1,12 +1,12 @@
 use anyhow::Result;
-use async_openai::types::responses::Role;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseEventKind};
 use crossterm::terminal;
 
 use crate::command::CommandHandler;
 use crate::event::service::{ResponseEventService, TickEventService};
-use crate::state::entry::Message;
-use crate::state::{Mode, ResponseStage, State, ToolCallStage};
+use crate::state::State;
+use crate::state::session::turn::Turn;
+use crate::state::session::{InteractionMode, Phase};
 
 pub struct TerminalEventHandler<'a> {
     resp_service: &'a ResponseEventService,
@@ -23,10 +23,10 @@ impl<'a> TerminalEventHandler<'a> {
 
     pub fn handle(&self, event: Event, state: &mut State) -> Result<()> {
         match event {
-            Event::Key(key) => match state.mode {
-                Mode::Prompt => self.handle_prompt_key(key, state),
-                Mode::Command => self.handle_command_key(key, state),
-                Mode::Scroll => self.handle_scroll_key(key, state)?,
+            Event::Key(key) => match state.session().interaction_mode {
+                InteractionMode::Prompt => self.handle_prompt_key(key, state),
+                InteractionMode::Command => self.handle_command_key(key, state),
+                InteractionMode::Scroll => self.handle_scroll_key(key, state)?,
             },
             Event::Mouse(mouse) => match mouse.kind {
                 // Step size 3 is comfortable, step size 1 feels too sluggish.
@@ -44,32 +44,36 @@ impl<'a> TerminalEventHandler<'a> {
         match key.modifiers {
             KeyModifiers::CONTROL => match key.code {
                 // CTRL-c: Exit prompt mode, enter command mode.
-                KeyCode::Char('c') => state.mode = Mode::Command,
+                KeyCode::Char('c') => {
+                    state.session_mut().interaction_mode = InteractionMode::Command
+                }
                 // CTRL-s: Exit prompt mode, enter scroll mode.
-                KeyCode::Char('s') => state.mode = Mode::Scroll,
+                KeyCode::Char('s') => {
+                    state.session_mut().interaction_mode = InteractionMode::Scroll
+                }
                 // CTRL-j: Break current line.
-                KeyCode::Char('j') => state.prompt_buffer.break_line(),
+                KeyCode::Char('j') => state.session_mut().prompt_buffer.break_line(),
                 // CTRL-w: Delete a word backward.
-                KeyCode::Char('w') => state.prompt_buffer.delete_word_backward(),
+                KeyCode::Char('w') => state.session_mut().prompt_buffer.delete_word_backward(),
                 // CTRL-u: Delete a line backward.
-                KeyCode::Char('u') => state.prompt_buffer.delete_line_backward(),
+                KeyCode::Char('u') => state.session_mut().prompt_buffer.delete_line_backward(),
                 _ => (),
             },
             KeyModifiers::SHIFT => {
                 if let KeyCode::Char(ch) = key.code {
-                    state.prompt_buffer.insert_char(ch)
+                    state.session_mut().prompt_buffer.insert_char(ch)
                 }
             }
             KeyModifiers::NONE => match key.code {
-                // Enter: Submit prompt
+                // Enter: Submit prompt.
                 KeyCode::Enter => self.submit_prompt(state),
-                KeyCode::Char(ch) => state.prompt_buffer.insert_char(ch),
-                KeyCode::Delete => state.prompt_buffer.delete_char(),
-                KeyCode::Backspace => state.prompt_buffer.delete_prev_char(),
-                KeyCode::Left => state.prompt_buffer.move_cursor_left(),
-                KeyCode::Right => state.prompt_buffer.move_cursor_right(),
-                KeyCode::Up => state.prompt_buffer.move_cursor_up(),
-                KeyCode::Down => state.prompt_buffer.move_cursor_down(),
+                KeyCode::Char(ch) => state.session_mut().prompt_buffer.insert_char(ch),
+                KeyCode::Delete => state.session_mut().prompt_buffer.delete_char(),
+                KeyCode::Backspace => state.session_mut().prompt_buffer.delete_prev_char(),
+                KeyCode::Left => state.session_mut().prompt_buffer.move_cursor_left(),
+                KeyCode::Right => state.session_mut().prompt_buffer.move_cursor_right(),
+                KeyCode::Up => state.session_mut().prompt_buffer.move_cursor_up(),
+                KeyCode::Down => state.session_mut().prompt_buffer.move_cursor_down(),
                 _ => (),
             },
             _ => (),
@@ -82,7 +86,7 @@ impl<'a> TerminalEventHandler<'a> {
                 // CTRL-s: Exit command mode, enter scroll mode.
                 KeyCode::Char('s') => {
                     state.command_buffer.clear();
-                    state.mode = Mode::Scroll;
+                    state.session_mut().interaction_mode = InteractionMode::Scroll;
                 }
                 // CTRL-j: Break current line.
                 KeyCode::Char('j') => state.command_buffer.break_line(),
@@ -92,23 +96,22 @@ impl<'a> TerminalEventHandler<'a> {
                 KeyCode::Char('u') => state.command_buffer.delete_line_backward(),
                 _ => (),
             },
-            KeyModifiers::SHIFT => {
-                if let KeyCode::Char(ch) = key.code {
-                    state.command_buffer.insert_char(ch)
-                }
+            KeyModifiers::SHIFT if let KeyCode::Char(ch) = key.code => {
+                state.command_buffer.insert_char(ch)
             }
+            KeyModifiers::SHIFT => {}
             KeyModifiers::NONE => match key.code {
                 // Esc: Exit command mode, enter prompt mode.
                 KeyCode::Esc => {
                     state.command_buffer.clear();
-                    state.mode = Mode::Prompt;
+                    state.session_mut().interaction_mode = InteractionMode::Prompt;
                 }
                 // Enter: Submit command.
                 KeyCode::Enter => self.submit_command(state),
                 // Backspace: Delete prev char or back to prompt mode.
                 KeyCode::Backspace => {
                     if state.command_buffer.is_empty() {
-                        state.mode = Mode::Prompt;
+                        state.session_mut().interaction_mode = InteractionMode::Prompt;
                     } else {
                         state.command_buffer.delete_prev_char();
                     }
@@ -127,7 +130,9 @@ impl<'a> TerminalEventHandler<'a> {
         match key.modifiers {
             KeyModifiers::CONTROL => match key.code {
                 // CTRL-c: Exit scroll mode, enter command mode.
-                KeyCode::Char('c') => state.mode = Mode::Command,
+                KeyCode::Char('c') => {
+                    state.session_mut().interaction_mode = InteractionMode::Command
+                }
                 // CTRL-u: Scroll up half screen.
                 KeyCode::Char('u') => scroll_up(state, (terminal::size()?.1 / 2) as usize),
                 // CTRL-d: Scroll down half screen.
@@ -144,9 +149,11 @@ impl<'a> TerminalEventHandler<'a> {
             },
             KeyModifiers::NONE => match key.code {
                 // Esc: Exit scroll mode, back to prompt mode.
-                KeyCode::Esc => state.mode = Mode::Prompt,
+                KeyCode::Esc => state.session_mut().interaction_mode = InteractionMode::Prompt,
                 // i: Exit scroll mode, back to prompt mode.
-                KeyCode::Char('i') => state.mode = Mode::Prompt,
+                KeyCode::Char('i') => {
+                    state.session_mut().interaction_mode = InteractionMode::Prompt
+                }
                 // Up: Scroll up one line.
                 KeyCode::Up => scroll_up(state, 1),
                 // Down: Scroll down one line.
@@ -160,20 +167,22 @@ impl<'a> TerminalEventHandler<'a> {
     }
 
     fn submit_prompt(&self, state: &mut State) {
-        if matches!(state.response_stage, ResponseStage::Finish)
-            && matches!(state.toolcall_stage, ToolCallStage::Finish)
-            && let Some(prompt) = state.prompt_buffer.take_content()
+        let session = state.session_mut();
+
+        if matches!(session.phase, Phase::Standby)
+            && let Some(prompt) = session.prompt_buffer.take_content()
         {
-            state.entries.push(Message::new(Role::User, prompt).into());
+            session.turns.push(Turn::new(prompt));
+            session.phase = Phase::Streaming {
+                pending_tools: None,
+            };
 
             self.resp_service.create_responses(
-                state.input_param(),
-                state.tools.clone(),
-                state.model().to_string(),
+                state.session().into(),
+                state.enabled_tools(),
+                state.model().to_owned(),
             );
-            self.tick_service.run();
-
-            state.response_stage = ResponseStage::Create;
+            self.tick_service.enqueue();
         }
     }
 
@@ -184,10 +193,10 @@ impl<'a> TerminalEventHandler<'a> {
     }
 }
 
-fn scroll_up(state: &mut State, value: usize) {
-    state.scroll = state.scroll.up(value);
+fn scroll_up(state: &mut State, delta: usize) {
+    state.session_mut().scroll.up(delta);
 }
 
-fn scroll_down(state: &mut State, value: usize) {
-    state.scroll = state.scroll.down(value);
+fn scroll_down(state: &mut State, delta: usize) {
+    state.session_mut().scroll.down(delta);
 }

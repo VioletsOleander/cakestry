@@ -5,19 +5,20 @@ use anyhow::Result;
 use crossterm::cursor::SetCursorStyle;
 use crossterm::execute;
 use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen};
-use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Constraint, Layout};
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Modifier, Style};
+use ratatui::widgets::{Fill, Widget};
+use ratatui::{Frame, Terminal};
 
 use crate::state::State;
 
-mod separator;
 mod status;
 mod stream;
+mod tick;
 
-use separator::Separator;
-use status::StatusLine;
-use stream::WidgetStream;
+use status::render_statusline;
+use stream::render_stream;
 
 pub struct Tui {
     terminal: Terminal<CrosstermBackend<Stdout>>,
@@ -47,9 +48,9 @@ impl Tui {
             ])
             .areas(frame.area());
 
-            WidgetStream::render(state, stream_area, frame);
-            Separator::render(separator_area, frame);
-            StatusLine::render(state, statusline_area, frame);
+            render_stream(state, stream_area, frame);
+            render_separator(separator_area, frame);
+            render_statusline(state, statusline_area, frame);
         })?;
 
         Ok(())
@@ -81,4 +82,10 @@ fn restore() {
                 .as_bytes(),
         );
     }
+}
+
+fn render_separator(area: Rect, frame: &mut Frame) {
+    Fill::new(" ")
+        .style(Style::default().add_modifier(Modifier::UNDERLINED))
+        .render(area, frame.buffer_mut());
 }
