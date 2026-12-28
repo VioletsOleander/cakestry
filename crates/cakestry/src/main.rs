@@ -1,7 +1,7 @@
 use anyhow::Result;
 use clap::Parser;
 use clap::builder::Styles;
-use crossbeam_channel::{bounded, select};
+use crossbeam_channel::{bounded, select, unbounded};
 
 mod command;
 mod config;
@@ -42,7 +42,7 @@ fn main() -> Result<()> {
 
     let (term_tx, term_rx) = bounded(1);
     let (resp_tx, resp_rx) = bounded(16);
-    let (tool_tx, tool_rx) = bounded(1);
+    let (tool_tx, tool_rx) = unbounded();
     let (tick_tx, tick_rx) = bounded(1);
 
     let term_service = TerminalEventService::build()?;
@@ -50,9 +50,9 @@ fn main() -> Result<()> {
     let tool_service = ToolEventService::new(tool_tx);
     let tick_service = TickEventService::new(tick_tx);
 
-    let term_handler = TerminalEventHandler::new(&resp_service);
-    let resp_handler = ResponseEventHandler::new(tool_service, &tick_service);
-    let tool_handler = ToolEventHandler::new(&resp_service, &tick_service);
+    let term_handler = TerminalEventHandler::new(&resp_service, &tick_service);
+    let resp_handler = ResponseEventHandler::new(&resp_service, &tick_service, tool_service);
+    let tool_handler = ToolEventHandler::new(&resp_service);
     let tick_handler = TickEventHandler::new();
 
     term_service.run(term_tx);

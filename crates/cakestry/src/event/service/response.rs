@@ -2,7 +2,7 @@ use anyhow::Result;
 use async_openai::Client;
 use async_openai::config::OpenAIConfig;
 use async_openai::error::OpenAIError;
-use async_openai::types::responses::{CreateResponseArgs, InputParam, ResponseStreamEvent, Tool};
+use async_openai::types::responses::{CreateResponse, InputParam, ResponseStreamEvent, Tool};
 use crossbeam_channel::Sender;
 use futures::stream::StreamExt;
 use tokio::runtime::{Builder, Runtime};
@@ -37,16 +37,15 @@ impl ResponseEventService {
         })
     }
 
-    // TODO: support cancellation
+    // TODO: support cancellation.
     pub fn create_responses(&self, input: InputParam, tools: Vec<Tool>, model: String) {
-        // Request build error implies code logic error and therefore is unrecoverable.
-        let request = CreateResponseArgs::default()
-            .model(model)
-            .input(input)
-            .tools(tools)
-            .stream(true)
-            .build()
-            .expect("model, input and tools should be enough to make CreateResponse");
+        let request = CreateResponse {
+            model: Some(model),
+            input,
+            tools: Some(tools),
+            stream: Some(true),
+            ..Default::default()
+        };
 
         tracing::debug!("the request to be sent is: {:#?}", request);
 
@@ -61,14 +60,14 @@ impl ResponseEventService {
                     while let Some(result) = stream.next().await {
                         tracing::debug!("received result: {:#?}", result);
 
-                        sender
-                            .send(result)
-                            .expect("the response event channel should be connected");
+                        if sender.send(result).is_err() {
+                            break;
+                        }
                     }
                 }
-                Err(err) => sender
-                    .send(Err(err))
-                    .expect("the response event channel should be connected"),
+                Err(err) => {
+                    let _ = sender.send(Err(err));
+                }
             }
         });
     }

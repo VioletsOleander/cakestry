@@ -1,7 +1,8 @@
 use std::process::Command;
 use std::thread;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Error, Result, anyhow, bail};
+use async_openai::types::responses::FunctionToolCall;
 use crossbeam_channel::Sender;
 use serde_json::Value;
 
@@ -13,6 +14,11 @@ pub struct ToolCall {
     pub arguments: String,
 }
 
+pub struct LaunchError {
+    pub call_id: String,
+    pub error: Error,
+}
+
 pub struct ToolEventService {
     sender: Sender<ToolEvent>,
 }
@@ -22,21 +28,20 @@ impl ToolEventService {
         Self { sender }
     }
 
-    pub fn run<'a>(&self, call: ToolCall, available_tools: impl Iterator<Item = &'a String>) {
+    pub fn launch<'a>(
+        &self,
+        call: ToolCall,
+        available_tools: impl Iterator<Item = &'a str>,
+    ) -> Result<(), LaunchError> {
         let mut command = match build_command(&call, available_tools) {
             Ok(command) => command,
             Err(error) => {
-                send_event(
-                    &self.sender,
-                    ToolEvent::Failure {
-                        call_id: call.id,
-                        error,
-                    },
-                );
-                return;
+                return Err(LaunchError {
+                    call_id: call.id,
+                    error,
+                });
             }
         };
-
         let sender = self.sender.clone();
 
         thread::spawn(move || {
@@ -55,16 +60,30 @@ impl ToolEventService {
                 },
             };
 
-            send_event(&sender, event);
+            if sender.send(event).is_err() {
+                tracing::debug!("tool event channel closed, dropping event");
+            };
         });
+
+        Ok(())
+    }
+}
+
+impl From<FunctionToolCall> for ToolCall {
+    fn from(value: FunctionToolCall) -> Self {
+        Self {
+            id: value.call_id,
+            name: value.name,
+            arguments: value.arguments,
+        }
     }
 }
 
 fn build_command<'a>(
     call: &ToolCall,
-    mut available_tools: impl Iterator<Item = &'a String>,
+    mut available_tools: impl Iterator<Item = &'a str>,
 ) -> Result<Command> {
-    if !available_tools.any(|v| v == &call.name) {
+    if !available_tools.any(|v| v == call.name) {
         bail!("tool `{}` is not available", call.name);
     }
 
@@ -73,7 +92,7 @@ fn build_command<'a>(
     // "man execve".
     // For now, we do not consider it, if this situation happens in the future,
     // consider classifying tools into two types: 1. use argv 2. use stdin (to
-    // avoid "arguments" too large to be passed in argv)
+    // avoid "arguments" too large to be passed in argv).
     let mut command = Command::new(&call.name);
     if let Some(args) = parse_args(&call.arguments)? {
         command.arg("--json").arg(args);
@@ -94,11 +113,5 @@ fn parse_args(arguments: &str) -> Result<Option<&str>> {
             "expected arguments to be a json object, got: {arguments}"
         )),
         Err(err) => Err(anyhow!("failed to parse arguments as json: {err}")),
-    }
-}
-
-fn send_event(sender: &Sender<ToolEvent>, event: ToolEvent) {
-    if sender.send(event).is_err() {
-        tracing::debug!("tool event channel closed, dropping event");
     }
 }

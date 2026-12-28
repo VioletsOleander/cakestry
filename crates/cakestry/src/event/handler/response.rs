@@ -1,3 +1,5 @@
+use std::num::NonZeroUsize;
+
 use async_openai::error::OpenAIError;
 use async_openai::types::responses::{
     OutputItem, ResponseOutputItemAddedEvent, ResponseOutputItemDoneEvent, ResponseStreamEvent,
@@ -5,23 +7,30 @@ use async_openai::types::responses::{
 };
 
 use crate::config::Tool;
-use crate::event::service::tool::ToolCall;
-use crate::event::service::{TickEventService, ToolEventService};
+use crate::event::service::tool::{LaunchError, ToolCall};
+use crate::event::service::{ResponseEventService, TickEventService, ToolEventService};
 use crate::state::State;
+use crate::state::session::Phase;
 use crate::state::session::turn::{
-    Response, ResponseContent, ResponseStatus, ToolInvokeContent, Turn,
+    InvocationContent, InvocationResult, Record, Response, ResponseContent, ResponseStatus, Turn,
 };
 
 pub struct ResponseEventHandler<'a> {
+    resp_service: &'a ResponseEventService,
     tick_service: &'a TickEventService,
     tool_service: ToolEventService,
 }
 
 impl<'a> ResponseEventHandler<'a> {
-    pub fn new(tool_service: ToolEventService, tick_service: &'a TickEventService) -> Self {
+    pub fn new(
+        resp_service: &'a ResponseEventService,
+        tick_service: &'a TickEventService,
+        tool_service: ToolEventService,
+    ) -> Self {
         Self {
-            tool_service,
+            resp_service,
             tick_service,
+            tool_service,
         }
     }
 
@@ -46,20 +55,19 @@ impl<'a> ResponseEventHandler<'a> {
                         }
                         _ => None,
                     },
-                    find_response(&event.item_id, last_turn(state)),
+                    find_response(&event.item_id, state.session_mut().last_turn_mut()),
                 );
             }
             ResponseStreamEvent::ResponseFunctionCallArgumentsDelta(event) => {
                 push_delta(
                     &event.delta,
                     |c| match c {
-                        ResponseContent::ToolInvoke(ToolInvokeContent::Function {
-                            arguments,
-                            ..
+                        ResponseContent::Invoke(InvocationContent::Function {
+                            arguments, ..
                         }) => Some(arguments),
                         _ => None,
                     },
-                    find_response(&event.item_id, last_turn(state)),
+                    find_response(&event.item_id, state.session_mut().last_turn_mut()),
                 );
             }
             ResponseStreamEvent::ResponseOutputTextDelta(event) => {
@@ -69,13 +77,13 @@ impl<'a> ResponseEventHandler<'a> {
                         ResponseContent::Answer(content) => Some(content),
                         _ => None,
                     },
-                    find_response(&event.item_id, last_turn(state)),
+                    find_response(&event.item_id, state.session_mut().last_turn_mut()),
                 );
             }
             ResponseStreamEvent::ResponseOutputItemDone(event) => {
                 self.handle_item_done(event, state)
             }
-            ResponseStreamEvent::ResponseCompleted(_) => {}
+            ResponseStreamEvent::ResponseCompleted(_) => self.handle_completed(state),
             ResponseStreamEvent::ResponseIncomplete(_) | ResponseStreamEvent::ResponseFailed(_) => {
                 self.abort(state)
             }
@@ -90,22 +98,10 @@ impl<'a> ResponseEventHandler<'a> {
 
     fn handle_item_add(&self, event: ResponseOutputItemAddedEvent, state: &mut State) {
         match event.item {
-            OutputItem::Reasoning(item) => {
-                push_response(item, state);
-                self.enqueue_tick(state);
-            }
-            OutputItem::FunctionCall(item) => {
-                push_response(item, state);
-                self.enqueue_tick(state);
-            }
-            OutputItem::WebSearchCall(item) => {
-                push_response(item, state);
-                self.enqueue_tick(state);
-            }
-            OutputItem::Message(item) => {
-                push_response(item, state);
-                self.enqueue_tick(state);
-            }
+            OutputItem::Reasoning(item) => state.session_mut().push_record(item),
+            OutputItem::FunctionCall(item) => state.session_mut().push_record(item),
+            OutputItem::WebSearchCall(item) => state.session_mut().push_record(item),
+            OutputItem::Message(item) => state.session_mut().push_record(item),
             _ => (),
         }
     }
@@ -113,108 +109,123 @@ impl<'a> ResponseEventHandler<'a> {
     fn handle_item_done(&self, event: ResponseOutputItemDoneEvent, state: &mut State) {
         match event.item {
             OutputItem::Reasoning(item) => {
-                let response = find_response(
-                    &item.id.expect("reasoning item should have an id"),
-                    last_turn(state),
-                );
+                let id = item.id.as_ref().expect("reasoning item should have an id");
+                let response = find_response(id, state.session_mut().last_turn_mut());
 
                 response.status = item.status.map_or(ResponseStatus::Completed, Into::into);
                 set_reasoning_summary(item.summary, response);
-
-                self.dequeue_tick(state);
             }
             OutputItem::FunctionCall(item) => {
-                let response = find_response(
-                    &item.id.expect("function call item should have an id"),
-                    last_turn(state),
-                );
+                let id = item
+                    .id
+                    .as_ref()
+                    .expect("function call item should have an id");
+                let response = find_response(id, state.session_mut().last_turn_mut());
 
                 response.status = item.status.map_or(ResponseStatus::Completed, Into::into);
-                self.launch_tool_call(
-                    ToolCall {
-                        id: item.call_id,
-                        name: item.name,
-                        arguments: item.arguments,
-                    },
-                    state,
-                );
-
-                self.dequeue_tick(state);
+                self.launch_tool_call(item.into(), state);
             }
             OutputItem::WebSearchCall(item) => {
-                let response = find_response(&item.id, last_turn(state));
+                let response = find_response(&item.id, state.session_mut().last_turn_mut());
 
                 response.status = item.status.into();
                 set_websearch_action(item.action, response);
-
-                self.dequeue_tick(state);
             }
             OutputItem::Message(item) => {
-                let response = find_response(&item.id, last_turn(state));
+                let response = find_response(&item.id, state.session_mut().last_turn_mut());
 
                 response.status = item.status.into();
-
-                self.dequeue_tick(state);
             }
             _ => (),
         }
     }
 
-    // Mark all unfinished responses as incomplete and stop ticking.
+    fn handle_completed(&self, state: &mut State) {
+        match state.session().phase {
+            Phase::Streaming { pending_tools } => match pending_tools {
+                // No local tool was invoked in this stream; the entire turn is finished.
+                None => {
+                    state.session_mut().phase = Phase::Ready;
+                    self.tick_service.dequeue();
+                }
+                Some(n) => match NonZeroUsize::new(n) {
+                    // Local tools were invoked and finished; continue the turn immediately.
+                    None => {
+                        state.session_mut().phase = Phase::Streaming {
+                            pending_tools: None,
+                        };
+                        self.resp_service.create_responses(
+                            state.session().into(),
+                            state.enabled_tools(),
+                            state.model().to_owned(),
+                        );
+                    }
+                    // Local tools are still running; hand off continuation to `ToolEventHandler`.
+                    Some(pending_tools) => {
+                        state.session_mut().phase = Phase::Executing { pending_tools };
+                    }
+                },
+            },
+            _ => panic!("session should be in streaming phase when response completes"),
+        }
+    }
+
+    // Mark all unfinished responses as incomplete and dequeue the turn's tick.
     fn abort(&self, state: &mut State) {
-        for response in last_turn(state).responses.iter_mut() {
-            if let ResponseStatus::InProgress = response.status {
+        for record in state.session_mut().last_turn_mut().records.iter_mut() {
+            if let Record::Model(response) = record
+                && let ResponseStatus::InProgress = response.status
+            {
                 response.status = ResponseStatus::Incomplete;
             }
         }
 
-        state.tick_queue = 0;
-        self.tick_service.stop();
+        // Guard against duplicate `abort` calls on the same stream.
+        if !matches!(state.session().phase, Phase::Ready) {
+            state.session_mut().phase = Phase::Ready;
+            self.tick_service.dequeue();
+        }
     }
 
     fn launch_tool_call(&self, call: ToolCall, state: &mut State) {
         let available_tools = state.tools.iter().filter_map(|v| match v {
-            Tool::Function { name, enabled, .. } if *enabled => Some(name),
+            Tool::Function { name, enabled, .. } if *enabled => Some(name.as_str()),
             _ => None,
         });
+        let result = self.tool_service.launch(call, available_tools);
 
-        self.tool_service.run(call, available_tools);
-    }
-
-    fn enqueue_tick(&self, state: &mut State) {
-        state.tick_queue += 1;
-
-        if state.tick_queue == 1 {
-            self.tick_service.start();
-        }
-    }
-
-    fn dequeue_tick(&self, state: &mut State) {
-        state.tick_queue -= 1;
-
-        if state.tick_queue == 0 {
-            self.tick_service.stop();
+        match &mut state.session_mut().phase {
+            Phase::Streaming { pending_tools } => match result {
+                Ok(()) => {
+                    *pending_tools.get_or_insert(0) += 1;
+                }
+                Err(err) => {
+                    *pending_tools.get_or_insert(0);
+                    state.session_mut().push_record(err);
+                }
+            },
+            _ => panic!("session should be in streaming phase when launching tool call"),
         }
     }
 }
 
-fn last_turn(state: &mut State) -> &mut Turn {
-    state
-        .session()
-        .turns
-        .last_mut()
-        .expect("the session should have at least one turn")
-}
-
-fn push_response(item: impl Into<Response>, state: &mut State) {
-    last_turn(state).responses.push(item.into());
+impl From<LaunchError> for Record {
+    fn from(value: LaunchError) -> Self {
+        Record::Tool(InvocationResult {
+            call_id: value.call_id,
+            content: value.error.to_string(),
+        })
+    }
 }
 
 fn find_response<'a>(id: &str, turn: &'a mut Turn) -> &'a mut Response {
-    turn.responses
+    turn.records
         .iter_mut()
         .rev()
-        .find(|v| v.id.as_deref() == Some(id))
+        .find_map(|record| match record {
+            Record::Model(response) if response.id == id => Some(response),
+            _ => None,
+        })
         .unwrap_or_else(|| panic!("turn should have a response with id `{id}`"))
 }
 
@@ -240,7 +251,7 @@ fn set_reasoning_summary(parts: Vec<SummaryPart>, response: &mut Response) {
 }
 
 fn set_websearch_action(action: Option<WebSearchToolCallAction>, response: &mut Response) {
-    let ResponseContent::ToolInvoke(ToolInvokeContent::WebSearch { action: value }) =
+    let ResponseContent::Invoke(InvocationContent::WebSearch { action: value }) =
         &mut response.content
     else {
         panic!("response should have websearch content");
