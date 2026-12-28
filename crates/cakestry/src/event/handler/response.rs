@@ -200,7 +200,7 @@ impl<'a> ResponseEventHandler<'a> {
                     *pending_tools.get_or_insert(0) += 1;
                 }
                 Err(err) => {
-                    *pending_tools.get_or_insert(0);
+                    pending_tools.get_or_insert(0);
                     state.session_mut().push_record(err);
                 }
             },
