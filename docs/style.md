@@ -6,14 +6,18 @@ If a comment starts with a capital letter, either a comment is a sentence fragme
 that is punctuated like a sentence but is grammatically incomplete), this comment should end with a
 period (`.`). The period marks the formal end of a write unit.
 
-If a comment starts with a non-capital letter, this comment should not end with a period (`.`).
+If a comment starts with a non-capital letter, this comment should not end with a period (`.`),
+unless it starts with a code identifier (preferably wrapped in backticks) and forms a complete
+sentence.
 
 Example:
 
 ```rust
-# Comment with captical letter should end with a period.
+// Comment with capital letter should end with a period.
 
-# comment with non-captical letter should not end with a period
+// comment with non-capital letter should not end with a period
+
+// `function_foo` is an identifier, so this comment should still end with a period.
 ```
 
 ## Order
@@ -55,7 +59,8 @@ In each file, write code in groups, with the following order:
 8. Enumeration implementation blocks
 9. Struct declarations
 10. Struct implementation blocks
-11. Functions
+11. External type implementation blocks
+12. Functions
 
 In each group, put `pub` items first.
 
@@ -112,6 +117,10 @@ impl PubFooStruct {
 
 impl FooStruct {
     // implementations
+}
+
+impl From<PubFooStruct> for ExternalType {
+    // implementation
 }
 
 pub fn pub_foo_function() {
