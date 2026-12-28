@@ -84,46 +84,43 @@ impl<'a, 'b> StreamRenderer<'a, 'b> {
                 self.render_turn(turn, false);
             }
 
-            self.render_turn(last_turn, !matches!(session.phase, Phase::Ready));
+            self.render_turn(last_turn, !matches!(session.phase, Phase::Standby));
         }
     }
 
-    fn render_turn(&mut self, turn: &Turn, is_active: bool) {
+    fn render_turn(&mut self, turn: &Turn, is_turn_active: bool) {
         self.render_prompt_paragraph(&turn.prompt, Color::Blue);
         self.render_separator();
+
+        let mut is_turn_waiting = true;
 
         for record in &turn.records {
             match record {
                 Record::Model(response) => {
-                    self.render_response(response, is_response_active(response, turn, is_active));
+                    let is_response_active = is_response_active(response, turn, is_turn_active);
+                    self.render_response(response, is_response_active);
+
+                    is_turn_waiting &= !is_response_active;
                 }
                 Record::Tool(result) => self.render_invocation_result(result),
             }
         }
+
+        if is_turn_active && is_turn_waiting {
+            let content = format!("{} Waiting", self.tick_icon);
+
+            self.render_paragraph(&content);
+            self.render_separator();
+        }
     }
 
-    fn render_response(&mut self, response: &Response, is_active: bool) {
+    fn render_response(&mut self, response: &Response, is_response_active: bool) {
         match &response.content {
-            ResponseContent::Reason { content, summary } => {
-                if is_active {
-                    let text = match content {
-                        Some(content) if !content.is_empty() => {
-                            format!("{} Thinking\n{content}", self.tick_icon)
-                        }
-                        _ => format!("{} Thinking", self.tick_icon),
-                    };
+            ResponseContent::Reason { .. } => {
+                if is_response_active {
+                    let content = format!("{} Thinking", self.tick_icon);
 
-                    self.render_paragraph(&text);
-                    self.render_separator();
-                } else if !summary.is_empty() {
-                    let text = summary.join("\n");
-
-                    self.render_paragraph(&text);
-                    self.render_separator();
-                } else if let Some(content) = content
-                    && !content.is_empty()
-                {
-                    self.render_paragraph(content);
+                    self.render_paragraph(&content);
                     self.render_separator();
                 }
             }
@@ -136,7 +133,7 @@ impl<'a, 'b> StreamRenderer<'a, 'b> {
             ResponseContent::Invoke(InvocationContent::Function {
                 name, arguments, ..
             }) => {
-                let content = if is_active {
+                let content = if is_response_active {
                     format!("{} Call: {name} with arguments {arguments}", self.tick_icon)
                 } else {
                     format!("Call: {name} with arguments {arguments}")
@@ -147,7 +144,7 @@ impl<'a, 'b> StreamRenderer<'a, 'b> {
             }
             ResponseContent::Invoke(InvocationContent::WebSearch { action }) => {
                 let label = format_websearch_action(action.as_ref());
-                let content = if is_active {
+                let content = if is_response_active {
                     format!("{} {label}", self.tick_icon)
                 } else {
                     label
@@ -296,11 +293,14 @@ pub fn render_stream(state: &mut State, area: Rect, frame: &mut Frame) {
         .set_limit(renderer.scroll_limit());
 }
 
-fn is_response_active(response: &Response, turn: &Turn, is_active_turn: bool) -> bool {
+fn is_response_active(response: &Response, turn: &Turn, is_turn_active: bool) -> bool {
     match &response.content {
+        ResponseContent::Answer(content) => {
+            matches!(response.status, ResponseStatus::InProgress) && !content.is_empty()
+        }
         ResponseContent::Invoke(InvocationContent::Function { call_id, .. }) => {
             matches!(response.status, ResponseStatus::InProgress)
-                || (is_active_turn && !has_invocation_result(turn, call_id))
+                || (is_turn_active && !has_invocation_result(turn, call_id))
         }
         _ => matches!(response.status, ResponseStatus::InProgress),
     }

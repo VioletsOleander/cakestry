@@ -145,7 +145,7 @@ impl<'a> ResponseEventHandler<'a> {
             Phase::Streaming { pending_tools } => match pending_tools {
                 // No local tool was invoked in this stream; the entire turn is finished.
                 None => {
-                    state.session_mut().phase = Phase::Ready;
+                    state.session_mut().phase = Phase::Standby;
                     self.tick_service.dequeue();
                 }
                 Some(n) => match NonZeroUsize::new(n) {
@@ -181,8 +181,8 @@ impl<'a> ResponseEventHandler<'a> {
         }
 
         // Guard against duplicate `abort` calls on the same stream.
-        if !matches!(state.session().phase, Phase::Ready) {
-            state.session_mut().phase = Phase::Ready;
+        if !matches!(state.session().phase, Phase::Standby) {
+            state.session_mut().phase = Phase::Standby;
             self.tick_service.dequeue();
         }
     }

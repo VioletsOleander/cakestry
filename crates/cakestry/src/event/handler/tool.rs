@@ -17,9 +17,9 @@ impl<'a> ToolEventHandler<'a> {
 
     pub fn handle(&self, event: ToolEvent, state: &mut State) {
         match state.session().phase {
-            Phase::Ready => {
+            Phase::Standby => {
                 // A background tool finished after the turn was aborted; drop the late result.
-                tracing::debug!("dropping late tool event in ready phase");
+                tracing::debug!("dropping late tool event in standby phase");
             }
             Phase::Streaming { pending_tools } => match pending_tools {
                 Some(n) if n > 0 => {

@@ -12,7 +12,7 @@ use turn::{Record, Turn};
 #[derive(Clone, Copy, Default)]
 pub enum Phase {
     #[default]
-    Ready,
+    Standby,
     Streaming {
         pending_tools: Option<usize>,
     },
@@ -114,4 +114,3 @@ impl From<&Session> for InputParam {
         input_items.into()
     }
 }
-

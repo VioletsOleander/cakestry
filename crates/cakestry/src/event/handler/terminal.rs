@@ -169,7 +169,7 @@ impl<'a> TerminalEventHandler<'a> {
     fn submit_prompt(&self, state: &mut State) {
         let session = state.session_mut();
 
-        if matches!(session.phase, Phase::Ready)
+        if matches!(session.phase, Phase::Standby)
             && let Some(prompt) = session.prompt_buffer.take_content()
         {
             session.turns.push(Turn::new(prompt));

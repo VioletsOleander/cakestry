@@ -18,7 +18,7 @@ pub fn render_statusline(state: &State, area: Rect, frame: &mut Frame) {
     let mode = state.session().interaction_mode;
 
     let mode_span = Span::from(mode_name(mode));
-    let model_span = if matches!(state.session().phase, Phase::Ready) {
+    let model_span = if matches!(state.session().phase, Phase::Standby) {
         Span::from(model)
     } else {
         Span::from(format!("{} {model}", tick_icon(state.tick)))
