@@ -7,6 +7,7 @@ use crossterm::execute;
 use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen};
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Modifier, Style};
 use ratatui::widgets::{Fill, Widget};
 use ratatui::{Frame, Terminal};
 
@@ -84,5 +85,7 @@ fn restore() {
 }
 
 fn render_separator(area: Rect, frame: &mut Frame) {
-    Fill::new("_").render(area, frame.buffer_mut());
+    Fill::new(" ")
+        .style(Style::default().add_modifier(Modifier::UNDERLINED))
+        .render(area, frame.buffer_mut());
 }
