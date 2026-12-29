@@ -76,7 +76,9 @@ impl TickEventService {
     }
 }
 
-/// Send a tick event without blocking. Returns `false` if the receiver has disconnected.
+/// Send a tick event without blocking.
+///
+/// Return `false` if the receiver has disconnected.
 fn send_tick(tick_tx: &Sender<TickEvent>, count: usize) -> bool {
     match tick_tx.try_send(TickEvent::new(count)) {
         // Drop the tick if the channel is full (main loop is busy); skipping a spinner frame is
