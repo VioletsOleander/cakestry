@@ -1,3 +1,4 @@
+use std::mem;
 use std::num::NonZeroUsize;
 
 use async_openai::error::OpenAIError;
@@ -98,10 +99,10 @@ impl<'a> ResponseEventHandler<'a> {
 
     fn handle_item_add(&self, event: ResponseOutputItemAddedEvent, state: &mut State) {
         match event.item {
-            OutputItem::Reasoning(item) => state.session_mut().push_record(item),
-            OutputItem::FunctionCall(item) => state.session_mut().push_record(item),
-            OutputItem::WebSearchCall(item) => state.session_mut().push_record(item),
-            OutputItem::Message(item) => state.session_mut().push_record(item),
+            OutputItem::Reasoning(item) => state.session_mut().push_record(item.into()),
+            OutputItem::FunctionCall(item) => state.session_mut().push_record(item.into()),
+            OutputItem::WebSearchCall(item) => state.session_mut().push_record(item.into()),
+            OutputItem::Message(item) => state.session_mut().push_record(item.into()),
             _ => (),
         }
     }
@@ -141,32 +142,47 @@ impl<'a> ResponseEventHandler<'a> {
     }
 
     fn handle_completed(&self, state: &mut State) {
-        match state.session().phase {
-            Phase::Streaming { pending_tools } => match pending_tools {
-                // No local tool was invoked in this stream; the entire turn is finished.
+        let session = state.session_mut();
+
+        if let Phase::Streaming {
+            pending_tools,
+            staged_results,
+        } = mem::take(&mut session.phase)
+        {
+            match NonZeroUsize::new(pending_tools) {
                 None => {
-                    state.session_mut().phase = Phase::Standby;
-                    self.tick_service.dequeue();
-                }
-                Some(n) => match NonZeroUsize::new(n) {
-                    // Local tools were invoked and finished; continue the turn immediately.
-                    None => {
-                        state.session_mut().phase = Phase::Streaming {
-                            pending_tools: None,
+                    if staged_results.is_empty() {
+                        // No local tool was invoked in this stream; the entire turn is finished.
+                        session.phase = Phase::Standby;
+                        self.tick_service.dequeue();
+                    } else {
+                        // Local tools were invoked and finished; continue the turn immediately.
+                        for result in staged_results {
+                            session.push_record(result.into());
+                        }
+
+                        session.phase = Phase::Streaming {
+                            pending_tools: 0,
+                            staged_results: Vec::new(),
                         };
+
                         self.resp_service.create_responses(
                             state.session().into(),
                             state.enabled_tools(),
                             state.model().to_owned(),
                         );
                     }
+                }
+                Some(pending_tools) => {
                     // Local tools are still running; hand off continuation to `ToolEventHandler`.
-                    Some(pending_tools) => {
-                        state.session_mut().phase = Phase::Executing { pending_tools };
+                    for result in staged_results {
+                        session.push_record(result.into());
                     }
-                },
-            },
-            _ => panic!("session should be in streaming phase when response completes"),
+                    session.phase = Phase::Executing { pending_tools };
+                }
+            }
+        } else {
+            panic!("session should be in streaming phase when response completes")
         }
     }
 
@@ -194,27 +210,27 @@ impl<'a> ResponseEventHandler<'a> {
         });
         let result = self.tool_service.launch(call, available_tools);
 
-        match &mut state.session_mut().phase {
-            Phase::Streaming { pending_tools } => match result {
-                Ok(()) => {
-                    *pending_tools.get_or_insert(0) += 1;
-                }
-                Err(err) => {
-                    pending_tools.get_or_insert(0);
-                    state.session_mut().push_record(err);
-                }
-            },
-            _ => panic!("session should be in streaming phase when launching tool call"),
+        if let Phase::Streaming {
+            pending_tools,
+            staged_results,
+        } = &mut state.session_mut().phase
+        {
+            match result {
+                Ok(()) => *pending_tools += 1,
+                Err(error) => staged_results.push(error.into()),
+            }
+        } else {
+            panic!("session should be in streaming phase when launching tool call")
         }
     }
 }
 
-impl From<LaunchError> for Record {
+impl From<LaunchError> for InvocationResult {
     fn from(value: LaunchError) -> Self {
-        Record::Tool(InvocationResult {
+        InvocationResult {
             call_id: value.call_id,
             content: value.error.to_string(),
-        })
+        }
     }
 }
 
