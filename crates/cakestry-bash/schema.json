@@ -1,0 +1,15 @@
+{
+  "name": "cakestry-bash",
+  "description": "Execute a bash command and return its exit code, stdout, and stderr.",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "command": {
+        "type": "string",
+        "description": "The bash command to execute."
+      }
+    },
+    "required": ["command"],
+    "additionalProperties": false
+  }
+}
