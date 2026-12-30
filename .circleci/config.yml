@@ -1,0 +1,29 @@
+version: 2.1
+
+jobs:
+  test:
+    docker:
+      - image: cimg/rust:1.97
+    environment:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - checkout
+      - restore_cache:
+          keys:
+            - cargo-v1-1.97-{{ checksum "Cargo.lock" }}
+            - cargo-v1-1.97-
+      - run:
+          name: Test
+          command: cargo test --workspace --locked
+      - save_cache:
+          key: cargo-v1-1.97-{{ checksum "Cargo.lock" }}
+          paths:
+            - ~/.cargo/registry/cache
+            - ~/.cargo/registry/index
+            - ~/.cargo/git/db
+            - target
+
+workflows:
+  ci:
+    jobs:
+      - test
