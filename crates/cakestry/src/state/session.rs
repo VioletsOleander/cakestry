@@ -7,14 +7,15 @@ use super::buffer::TextBuffer;
 
 pub mod turn;
 
-use turn::{Record, Turn};
+use turn::{InvocationResult, Record, Turn};
 
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 pub enum Phase {
     #[default]
     Standby,
     Streaming {
-        pending_tools: Option<usize>,
+        pending_tools: usize,
+        staged_results: Vec<InvocationResult>,
     },
     Executing {
         pending_tools: NonZeroUsize,
@@ -69,8 +70,8 @@ impl Session {
     /// Push a record into the latest turn.
     ///
     /// Panics if the session has no turns.
-    pub fn push_record(&mut self, record: impl Into<Record>) {
-        self.last_turn_mut().records.push(record.into());
+    pub fn push_record(&mut self, record: Record) {
+        self.last_turn_mut().records.push(record);
     }
 }
 

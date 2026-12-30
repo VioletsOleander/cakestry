@@ -6,7 +6,7 @@ use crate::event::ToolEvent;
 use crate::event::service::ResponseEventService;
 use crate::state::State;
 use crate::state::session::Phase;
-use crate::state::session::turn::{InvocationResult, Record};
+use crate::state::session::turn::InvocationResult;
 
 pub struct ToolEventHandler<'a> {
     resp_service: &'a ResponseEventService,
@@ -18,31 +18,33 @@ impl<'a> ToolEventHandler<'a> {
     }
 
     pub fn handle(&self, event: ToolEvent, state: &mut State) {
-        match state.session().phase {
+        let session = state.session_mut();
+
+        match &mut session.phase {
             Phase::Standby => {
                 // A background tool finished after the turn was aborted; drop the late result.
                 tracing::debug!("dropping late tool event in standby phase");
             }
-            Phase::Streaming { pending_tools } => match pending_tools {
-                Some(n) if n > 0 => {
-                    let session = state.session_mut();
-
-                    session.push_record(event);
-                    session.phase = Phase::Streaming {
-                        pending_tools: Some(n - 1),
-                    };
-                }
-                _ => panic!("session should have pending tools when receiving tool event"),
-            },
+            Phase::Streaming {
+                pending_tools,
+                staged_results,
+            } => {
+                // The response stream is still active; stage the result.
+                *pending_tools = pending_tools
+                    .checked_sub(1)
+                    .expect("session should have pending tools when receiving tool event");
+                staged_results.push(event.into());
+            }
             Phase::Executing { pending_tools } => {
-                let session = state.session_mut();
-
-                session.push_record(event);
+                // The response stream has completed; append the result directly.
                 match NonZeroUsize::new(pending_tools.get() - 1) {
                     None => {
+                        session.push_record(InvocationResult::from(event).into());
                         session.phase = Phase::Streaming {
-                            pending_tools: None,
+                            pending_tools: 0,
+                            staged_results: Vec::new(),
                         };
+
                         self.resp_service.create_responses(
                             state.session().into(),
                             state.enabled_tools(),
@@ -50,6 +52,7 @@ impl<'a> ToolEventHandler<'a> {
                         );
                     }
                     Some(remain) => {
+                        session.push_record(InvocationResult::from(event).into());
                         session.phase = Phase::Executing {
                             pending_tools: remain,
                         };
@@ -60,14 +63,14 @@ impl<'a> ToolEventHandler<'a> {
     }
 }
 
-impl From<ToolEvent> for Record {
+impl From<ToolEvent> for InvocationResult {
     fn from(value: ToolEvent) -> Self {
         let (call_id, content) = match value {
             ToolEvent::Success { call_id, output } => (call_id, format_output(output)),
             ToolEvent::Failure { call_id, error } => (call_id, error.to_string()),
         };
 
-        Record::Tool(InvocationResult { call_id, content })
+        InvocationResult { call_id, content }
     }
 }
 

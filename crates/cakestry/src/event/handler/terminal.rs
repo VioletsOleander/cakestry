@@ -174,7 +174,8 @@ impl<'a> TerminalEventHandler<'a> {
         {
             session.turns.push(Turn::new(prompt));
             session.phase = Phase::Streaming {
-                pending_tools: None,
+                pending_tools: 0,
+                staged_results: Vec::new(),
             };
 
             self.resp_service.create_responses(
