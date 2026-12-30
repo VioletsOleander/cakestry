@@ -1,7 +1,7 @@
 use std::fs;
+use std::path::PathBuf;
 
 use anyhow::{Context, Result};
-use async_openai::types::responses::{FunctionTool, Tool as OpenAITool, WebSearchTool};
 use serde::Deserialize;
 
 #[derive(Deserialize, Debug)]
@@ -24,16 +24,8 @@ pub struct Provider {
 #[derive(Deserialize, Debug)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Tool {
-    Function {
-        name: String,
-        parameters: Option<String>,
-        description: Option<String>,
-        enabled: bool,
-    },
-    WebSearch {
-        name: String,
-        enabled: bool,
-    },
+    Function { schema: PathBuf, enabled: bool },
+    WebSearch { name: String, enabled: bool },
 }
 
 impl Config {
@@ -42,25 +34,5 @@ impl Config {
             .with_context(|| format!("failed to read content from path '{}'", path))?;
 
         toml::from_str(&content).context("failed to parse config content")
-    }
-}
-
-impl From<&Tool> for OpenAITool {
-    fn from(value: &Tool) -> Self {
-        match value {
-            Tool::Function {
-                name,
-                parameters,
-                description,
-                ..
-            } => FunctionTool {
-                name: name.clone(),
-                parameters: parameters.clone().map(Into::into),
-                description: description.clone(),
-                ..Default::default()
-            }
-            .into(),
-            Tool::WebSearch { .. } => WebSearchTool::default().into(),
-        }
     }
 }

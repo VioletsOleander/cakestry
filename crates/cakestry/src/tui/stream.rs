@@ -143,11 +143,11 @@ impl<'a, 'b> StreamRenderer<'a, 'b> {
                 self.render_separator();
             }
             ResponseContent::Invoke(InvocationContent::WebSearch { action }) => {
-                let label = format_websearch_action(action.as_ref());
+                let action = format_websearch_action(action.as_ref());
                 let content = if is_response_active {
-                    format!("{} {label}", self.tick_icon)
+                    format!("{} {action}", self.tick_icon)
                 } else {
-                    label
+                    action
                 };
 
                 self.render_paragraph(&content);

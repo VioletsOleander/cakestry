@@ -1,4 +1,6 @@
+use std::fmt::Write;
 use std::num::NonZeroUsize;
+use std::process::Output;
 
 use crate::event::ToolEvent;
 use crate::event::service::ResponseEventService;
@@ -61,38 +63,26 @@ impl<'a> ToolEventHandler<'a> {
 impl From<ToolEvent> for Record {
     fn from(value: ToolEvent) -> Self {
         let (call_id, content) = match value {
-            ToolEvent::Success { call_id, output } => {
-                let content = if output.status.success() {
-                    match String::from_utf8(output.stdout) {
-                        Ok(stdout) => stdout,
-                        // from_utf8_lossy will insert signs to replace invalid characters, so clone
-                        // must be used here.
-                        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
-                    }
-                } else {
-                    let stderr = String::from_utf8_lossy(&output.stderr);
-
-                    match output.status.code() {
-                        Some(code) => {
-                            format!(
-                                "error: process exited with code {}, with stderr {}",
-                                code, stderr
-                            )
-                        }
-                        None => {
-                            format!(
-                                "error: process terminated by signal, with stderr {}",
-                                stderr
-                            )
-                        }
-                    }
-                };
-
-                (call_id, content)
-            }
+            ToolEvent::Success { call_id, output } => (call_id, format_output(output)),
             ToolEvent::Failure { call_id, error } => (call_id, error.to_string()),
         };
 
         Record::Tool(InvocationResult { call_id, content })
     }
+}
+
+fn format_output(output: Output) -> String {
+    let mut content = match output.status.code() {
+        Some(code) => format!("exit_code: {code}\n"),
+        None => "exit_status: terminated by signal\n".to_owned(),
+    };
+
+    for (label, bytes) in [("stdout", &output.stdout), ("stderr", &output.stderr)] {
+        if !bytes.is_empty() {
+            let text = String::from_utf8_lossy(bytes);
+            let _ = writeln!(content, "{label}:\n{}", text);
+        }
+    }
+
+    content
 }

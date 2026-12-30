@@ -1,13 +1,15 @@
 use anyhow::{Context, Result};
 use async_openai::types::responses::Tool as OpenAITool;
 
-use crate::config::{Config, Provider, Tool};
+use crate::config::{Config, Provider};
 
 pub mod buffer;
 pub mod session;
+pub mod tool;
 
 use buffer::TextBuffer;
 use session::Session;
+use tool::Tool;
 
 #[derive(Default)]
 pub struct State {
@@ -24,7 +26,12 @@ pub struct State {
 
 impl State {
     pub fn build(config: Config) -> Result<Self> {
-        let tools = config.tools.unwrap_or_default();
+        let tools = config
+            .tools
+            .unwrap_or_default()
+            .into_iter()
+            .map(Tool::from_config)
+            .collect::<Result<Vec<_>>>()?;
         let providers = config.providers;
 
         let (provider_index, provider) = providers

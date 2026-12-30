@@ -6,7 +6,6 @@ use async_openai::types::responses::{
     SummaryPart, SummaryTextContent, WebSearchToolCallAction,
 };
 
-use crate::config::Tool;
 use crate::event::service::tool::{LaunchError, ToolCall};
 use crate::event::service::{ResponseEventService, TickEventService, ToolEventService};
 use crate::state::State;
@@ -14,6 +13,7 @@ use crate::state::session::Phase;
 use crate::state::session::turn::{
     InvocationContent, InvocationResult, Record, Response, ResponseContent, ResponseStatus, Turn,
 };
+use crate::state::tool::Tool;
 
 pub struct ResponseEventHandler<'a> {
     resp_service: &'a ResponseEventService,
