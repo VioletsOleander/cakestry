@@ -19,8 +19,3 @@ extend-exclude = [
 
 [workspace.metadata.typos.default.extend-words]
 Ratatui = "Ratatui"
-
-# The profile that 'dist' will build with
-[profile.dist]
-inherits = "release"
-lto = "thin"
